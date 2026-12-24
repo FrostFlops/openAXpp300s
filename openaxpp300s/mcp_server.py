@@ -47,7 +47,13 @@ UNSAFE_OPERATION (over the bench limits or would trip a protection), NOT_APPLIED
 follow: only detectable with the output on, e.g. the supply shows the Chinese screen).
 Every frame, status queries included, makes the supply rewrite one EEPROM cell (the setting under its front-panel
 cursor; no wear levelling): poll slowly (watch/log default 1 s) and suggest selecting the DATA box on the supply for
-long logs.
+long logs. (Vendor firmware V1.4.4; a supply flashed with the repository's firmware patch, menu title "(1.4.4E)",
+saves nothing for queries; the tool cannot tell which firmware runs.)
+With VSET at 0.30 V or below the supply hides an outside voltage on the terminals (battery, charged capacitor) from
+vout_v while its OVP still sees it: `status` then carries `vout_note`, and `set` refuses an OVP lower than the one in
+force. To lower it, give a VSET above 0.30 V in the same call (output off: the tool steps VSET to 0.31 V first and
+checks against a fresh reading; output on: raise VSET to 0.31 V in a call of its own first, with the ISET
+wanted, since an OCP below what the load draws at 0.31 V would trip).
 Safety: a power supply can damage what is connected. Before switching the output on or raising voltage/current, know
 what is connected (ask the user if the bench limits and their note do not say). The bench limits (CLI `openaxpp300s
 limits`) are the user's; never ask to raise them yourself without the user's OK. Do not deliberately trip
@@ -83,7 +89,10 @@ TOOLS = [
                     'protections that must wait for the output to come down). With the output on, waits until the '
                     'output follows a new voltage (settled). Refused (UNSAFE_OPERATION): values over the bench '
                     'limits, OVP closer than max(0.2 V, 1.5 %) above VSET (given now or as sent last), an OVP/OCP '
-                    'at or below what the terminals show now, OPP/OTP at the present power/temperature. VSET/ISET/'
+                    'at or below what the terminals show now, OPP/OTP at the present power/temperature, and an OVP '
+                    'below the one in force while VSET (as sent last) is 0.30 V or below (the reading then hides '
+                    'outside voltages; give a VSET above 0.30 V in the same call, with the output off, or raise '
+                    'VSET to 0.31 V on its own first, with the ISET wanted). VSET/ISET/'
                     'OVP/OCP/DELAY/REV act on the Digital/Waveform screens only: with the output on a VSET that the '
                     'output does not follow gives NOT_APPLIED; with the output off nothing can be verified, so check '
                     'vout_v after switching on.',

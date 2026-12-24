@@ -105,6 +105,9 @@ def _status_doc(sup, st):
         doc['note'] = ('the output is ON but this tool did not switch it on%s: switched on on the front panel (or by '
                        'another program); the settings in force may differ from last_sent'
                        % (' (it last switched it off at %s)' % runner.local_time(lo['t']) if lo else ''))
+    vnote = sup.vout_hidden_note(doc['last_sent'])
+    if vnote:
+        doc['vout_note'] = vnote
     lim = state.get_limits()
     if any(v is not None for k, v in lim.items() if k != 'updated'):
         doc['limits'] = lim
@@ -122,6 +125,8 @@ def _status_text(o):
         lines.append('limits: %s' % o['limits'])
     if o.get('note'):
         lines.append('note: %s' % o['note'])
+    if o.get('vout_note'):
+        lines.append('vout: %s' % o['vout_note'])
     return '\n'.join(lines)
 
 

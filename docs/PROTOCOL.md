@@ -11,7 +11,7 @@ Every protocol statement is tagged with how it is known.
 | Tag | Meaning |
 |---|---|
 | FIRMWARE | Seen in the disassembly of the supply firmware V1.4.4. The address of the code is given (`0x0800xxxx`, flash) or of the variable (`0x2000xxxx`, RAM). Where the disassembly was also run in an emulator the text says so. |
-| MEASURED | Observed on a real supply on 2026-11-07, in three sessions: AX PP300S firmware V1.4.4, Windows 11, CH340 USB-serial bridge, input 19.8 V (in the second and third sessions from a 65 W USB-PD charger on the Type-C power input). Reference instrument: a Fluke 289, as a voltmeter (10 MOhm input) and, in series with an electronic load, as an ammeter (A jack). |
+| MEASURED | Observed on a real supply on 2026-11-07, in three sessions: AX PP300S firmware V1.4.4, Windows 11, CH340 USB-serial bridge, input 19.8 V (in the second and third sessions from a 65 W USB-PD charger on the Type-C power input). Reference instrument: a Fluke 289, as a voltmeter (10 MOhm input) and, in series with an electronic load, as an ammeter (A jack). On 2026-11-16 also a logic analyzer (DSCope M454, two digital inputs, 1.6 V threshold) on the EEPROM's I2C lines inside the supply (section 9). |
 | VENDOR | Taken from the vendor serial-protocol PDF, the vendor user manual V1.1, the vendor PC application V1.2, or the change log that comes with firmware V1.4.4. |
 | INFERRED | Concluded from code, names or analogy but not proven. Treat it as a hypothesis. |
 
@@ -47,6 +47,10 @@ Third session (after the user calibrated the supply's current on the front panel
 
 - the current limit (CC) from 0.05 A to 5 A against the Fluke 289, inside the vendor specification at every point (section 12.4); CC verified up to 5 A and about 17.5 W, no protection tripped.
 
+Fourth session (2026-11-16, unmodified firmware V1.4.4, a logic analyzer on the EEPROM's I2C lines):
+
+- the EEPROM writes caused by serial frames, status queries included: one status query gives two byte writes of the field under the cursor (section 9).
+
 Not yet verified on hardware:
 
 - OCP, OPP and OTP trips (only two OVP trips were seen, in the first session; no protection tripped in the second or third);
@@ -54,7 +58,7 @@ Not yet verified on hardware:
 - currents above 5 A and powers above about 20 W;
 - the DC5525 input connector;
 - CC accuracy at output voltages other than about 3 V (all CC points were taken there);
-- the EEPROM writes themselves: there is code evidence that every frame, status queries included, sets the save flag (section 9), but no write was observed on the hardware.
+- the EEPROM writes on the Chinese screen, with the cursor on fields other than V-SET, and of the colour save (only the Digital screen with the cursor on V-SET was probed; section 9).
 
 Everything in this document about those areas comes from FIRMWARE or VENDOR evidence only.
 
@@ -176,11 +180,11 @@ Frame `A5 FF lo hi chk 5A`. The data bytes are ignored but must give a valid che
 | Offset | Size | Field | Unit | Notes | Evidence |
 |---|---|---|---|---|---|
 | 0 | 1 | head | | `A5` | FIRMWARE |
-| 1 | 2 | Vout | 1 mV | Output voltage. Unsigned in practice. Reads 0 when the internal value is below 9 (mV scale, `0x0800C646` to `0x0800C65C`). | FIRMWARE |
-| 3 | 2 | Iout | 1 mA | Output current. | FIRMWARE |
-| 5 | 2 | Pout | 10 mW | `Vout_mV * Iout_mA / 1000` in mW, divided by 10 (`0x0800C666`, `0x0800C954`). | FIRMWARE |
-| 7 | 2 | Vin | 10 mV | Input voltage of the connector in use. Computed once per second from an ADC channel with a calibration factor (`0x0800B0B2` to `0x0800B15C`). The code does not fix the unit; the vendor PDF gives 0.01 V, which agrees with a reading on the real supply (0x07BD = 19.81 V). | FIRMWARE, VENDOR, MEASURED |
-| 9 | 2 | temperature | 0.1 C | Signed 16-bit in the host (the firmware sign-extends all six values before packing). Written by the display loops (`0x08008C4E`). The unit is the one in the vendor PDF and is consistent with the fan thresholds 50.0 C and 45.0 C and the OTP compare (INFERRED from the code). | FIRMWARE, VENDOR |
+| 1 | 2 | Vout | 1 mV | Output voltage from the INA226 monitor's bus-voltage register (raw x 1.25 mV, no calibration factor), read every 100 ms (`0x0800C36C`; Chinese screen `0x0800C22C`). Smoothed: a reading within 100 mV of the previous one for 3 or more reads gives (new + 2 x old) / 3. With VSET at 0.30 V or below, a reading above VSET + 30 mV is discarded and the last accepted value repeated (`0x0800C42E` to `0x0800C47C`), so a voltage driven onto the terminals from outside does not show (section 7). Unsigned in practice. Reads 0 when the internal value is below 9 (mV scale, `0x0800C646` to `0x0800C65C`). Not the voltage OVP compares (section 7). | FIRMWARE |
+| 3 | 2 | Iout | 1 mA | Output current from the INA226 shunt-voltage register: raw x 500 / K - 2 mA, with K the current divisor from EEPROM 0x23/0x24 (default 1000), then the current filter (`0x0800C47E` to `0x0800C53C`). With K = 1000 that is 0.5 mA per 2.5 uV, a nominal 5 mOhm shunt (INFERRED). A negative shunt voltage or more than 13 A reads 0. Not the current OCP compares (section 7). | FIRMWARE |
+| 5 | 2 | Pout | 10 mW | `Vout_mV * Iout_mA / 1000` in mW, divided by 10 (`0x0800C666`, `0x0800C954`), from the two INA226 values above; the INA226 power register is not used. | FIRMWARE |
+| 7 | 2 | Vin | 10 mV | Input voltage, computed once per second from ADC channel 14 (PC4, nominal 1:11) when that reads 2.00 V or more, otherwise from channel 7 (PA7, nominal 1:21) (`0x0800B0B2` to `0x0800B15C`). Its calibration factor is fixed at 1.000 (never written). The code does not fix the unit; the vendor PDF gives 0.01 V, which agrees with a reading on the real supply (0x07BD = 19.81 V). | FIRMWARE, VENDOR, MEASURED |
+| 9 | 2 | temperature | 0.1 C | Signed 16-bit in the host (the firmware sign-extends all six values before packing). From an NTC thermistor on ADC channel 2 (PA2), sampled once per second and converted by the display loops (`0x08008C4E`, beta equation at `0x08008B68`: 10 kOhm at 25 C, B 3380, against 10 kOhm to 3.3 V). The unit is the one in the vendor PDF and is consistent with the fan thresholds 50.0 C and 45.0 C and the OTP compare (INFERRED from the code). | FIRMWARE, VENDOR |
 | 11 | 1 | CC flag | | 0 or 1 only (section 5.3). | FIRMWARE |
 | 12 | 1 | output flag | | 0 or 1 only (section 5.4). | FIRMWARE |
 | 13 | 1 | checksum | | Sum of bytes 1 to 12 mod 256. | FIRMWARE (`0x08000F48`); VENDOR |
@@ -192,7 +196,7 @@ The reply carries no field for OVP, OCP, OPP, OTP or SCP flags, no setpoints and
 
 ### 5.3 Byte 11, the CC flag
 
-FIRMWARE: the only writers are `0x0800AF72` and `0x0800AF7A`, in the 1 kHz slot of TIM2. The code averages 2 samples of one ADC channel (`0x08008B0C`) and stores 1 when the average is below 3600 counts, else 0. The firmware itself uses it as the hardware CC indicator in regulation (`0x0800B38C`). It is computed whatever the output state is.
+FIRMWARE: the only writers are `0x0800AF72` and `0x0800AF7A`, in the 1 kHz slot of TIM2. The code averages 2 samples of ADC channel 9 (PB1; `0x0800AF46`, helper `0x08008B0C`) and stores 1 when the average is below 3600 counts (about 2.90 V), else 0. The firmware itself uses it as the hardware CC indicator in regulation (`0x0800B38C`). It is computed whatever the output state is.
 
 Meaning for hosts:
 
@@ -201,7 +205,7 @@ Meaning for hosts:
 | Output on, in constant voltage | 0 | MEASURED (after soft start, also in CV under a 0.5 A load) |
 | Output on, in constant current | 1 | FIRMWARE; MEASURED under load (electronic load in CV mode at 3.0 V, ISET 0.1 to 1.0 A in the second session and 0.05 to 5 A in the third: the tool reported CC at every step) |
 | First about 1.1 s after the output switches on (soft start: the output stays at about 0.011 V, then rises) | 1 | MEASURED |
-| Output off | Not meaningful. It reads 1 (seen once as 0). The sense node reads low with no output; the cause is INFERRED. | MEASURED |
+| Output off | Not meaningful. It reads 1 (seen once as 0). The sense node reads low with no output; the cause is INFERRED: with CC first (the default) the output-off path sets the current reference PWM to 0 (`0x0800BFFA`), and if PB1 is the output of the CC error amplifier, that amplifier is in control whenever its reference is near 0. The soft start holds the same reference at the 0.01 A step for 1 s with CC first, which fits the 1 during the soft start. Untested prediction: with CV first the off path keeps the current reference and zeroes the voltage reference (`0x0800BE7A` to `0x0800BF0C`), so byte 11 should read 0 with the output off. | MEASURED, FIRMWARE |
 
 The display shows `STATE: CV` or `STATE: CC` only when byte 12 is 1, and `STATE: CLOSE` otherwise (FIRMWARE `0x080019E0` to `0x08001A46`). Host rule: ignore byte 11 when byte 12 is 0, and do not treat byte 11 = 1 during the first 1.5 s after ON as a real current limit. The tool reports `mode` OFF when byte 12 is 0 and CC/CV from byte 11 otherwise; it also exposes the raw `cc_flag`.
 
@@ -221,9 +225,9 @@ MEASURED: with DELAY and REV at 0, byte 12 becomes 1 at once after ON and 0 at o
 Byte 12 = 1 does not guarantee a live output. FIRMWARE (`0x0800B26A` to `0x0800B2F2`): the 1 kHz slot gates the output-enable pin (PC6) with two more conditions; the meaning is INFERRED:
 
 - on the Chinese screen, with the cursor on the list-select box (cursor 6) and the knob in value-edit mode, PC6 is held off;
-- PC6 is driven on only if a second ADC channel (2-sample average times 1.692) is below 1600.0.
+- PC6 is driven on only if ADC channel 7 (PA7; 2-sample average times 1.692) is above 1600.0, that is above about 16.00 V on the node it senses at its nominal 1:21 scale. The compare at `0x0800EC14` is the library's reversed double compare, and `bhs` at `0x0800B2E4` leads to PC6 off (an earlier version of this document had the direction the wrong way round).
 
-In both cases the reply says ON while the output is physically off. Whether the second gate can act in normal use is open (section 15).
+In both cases the reply says ON while the output is physically off. The second gate holds the output off while the PA7 node is low; whether that node is the DC5525 jack or the bus that feeds the buck, and so whether the gate acts in normal use on Type-C power, is open (section 15).
 
 A trip is visible only as byte 12 falling to 0 without a host command. It cannot be told from a front-panel OFF, a Chinese-screen cut-off, a REV off phase, or entering the settings menu. FIRMWARE: every trip clears both `0x20000101` and `0x20000102` and drives PC6 low.
 
@@ -235,7 +239,7 @@ MEASURED: the output came on three times while the tool sent no ON frame (the Fl
 |---|---|---|
 | Vout, Iout, Pout | On every second 50 ms tick, i.e. every 100 ms (parity test `0x0800C1C4`). | FIRMWARE |
 | Vin | Once per second. | FIRMWARE (`0x0800B0B2`) |
-| Temperature | By the display loops; the rate is INFERRED. | FIRMWARE, INFERRED |
+| Temperature | Sampled once per second (TIM2, `0x0800B162`), converted by the display loops. | FIRMWARE |
 | Byte 11 | Every 1 ms. | FIRMWARE |
 | Byte 12 | Every 50 ms tick (TIM3 output logic). | FIRMWARE |
 
@@ -357,15 +361,16 @@ FIRMWARE. Trip flags: OVP `0x20000120`, OCP `0x20000121`, SCP `0x20000122`, OTP 
 
 | Protection | Trip condition | Where | Checked with output off |
 |---|---|---|---|
-| OVP | OVP setting is less than or equal to the measured voltage (both in 10 mV). No debounce. Not active while a front-panel voltage-correction mode is on. | TIM2 1 kHz slot, `0x0800B040` to `0x0800B068` (Chinese: `0x0800AFB4` to `0x0800AFEC`) | Yes |
-| OCP | OCP setting is less than or equal to the measured current (clamped to 12.00 A) for 100 consecutive 1 ms samples (about 100 ms). Not active while a front-panel current-correction mode is on. | TIM2 1 kHz slot, `0x0800B06A` to `0x0800B0B0` | Yes |
-| OPP | `floor(Pout in mW / 1000)` is greater than the OPP limit in W. | Main loop, `0x08001368` (Digital) and `0x08002200` (Chinese) | Yes (power is 0) |
-| OTP | Temperature (0.1 C) is greater than or equal to `n * 100`. | Main loop, `0x0800195E` and `0x08002224` | Yes |
+| OVP | OVP setting is less than or equal to the measured voltage (both in 10 mV). The voltage is the MCU's ADC channel 8 (PB0, about Vout / 10, 10-sample average, its own calibration from EEPROM 0x28 to 0x2A; `0x0800AED8` to `0x0800AF26`), not the INA226 value in the reply. No debounce. Not active while a front-panel voltage-correction mode is on. | TIM2 1 kHz slot, `0x0800B040` to `0x0800B068` (Chinese: `0x0800AFB4` to `0x0800AFEC`) | Yes |
+| OCP | OCP setting is less than or equal to the measured current (clamped to 12.00 A) for 100 consecutive 1 ms samples (about 100 ms). The current is ADC channel 15 (PC5, scaled with the current divisor K and calibration from EEPROM; `0x0800AE70` to `0x0800AEBE`), not the INA226 value in the reply. Not active while a front-panel current-correction mode is on. | TIM2 1 kHz slot, `0x0800B06A` to `0x0800B0B0` | Yes |
+| OPP | `floor(Pout in mW / 1000)` is greater than the OPP limit in W. Pout is the INA226-based value of the reply. | Main loop, `0x08001368` (Digital) and `0x08002200` (Chinese) | Yes (power is 0) |
+| OTP | Temperature (0.1 C, the NTC on PA2) is greater than or equal to `n * 100`. | Main loop, `0x0800195E` and `0x08002224` | Yes |
 | SCP | Never raised: the flag has no setter in V1.4.4. | `0x20000122` | n/a |
 
 On a trip, FIRMWARE: the output-enable pin is driven low, both `0x20000101` and `0x20000102` are cleared, and the trip flag is set. The display shows `Warning: OVP` (or OCP, OTP, OPP) and an alarm tone sounds.
 
 - Because OVP and OCP are compared with the measured terminal values even with the output off, a battery or a charged capacitor on the output, or an OVP below the voltage that is present, trips a supply that is off. OVP 0 trips within 1 ms and keeps re-tripping; OCP 0 trips after about 100 ms.
+- OVP and OCP read other sensors than the reply (ADC against INA226), each with its own calibration, so the reply's Vout and Iout are an estimate of what the protections see, not the same number. With VSET at 0.30 V or below the reply can hide a voltage driven onto the terminals (section 5.2) while OVP sees it: a host that sets OVP from the reply in that state can trip the supply (FIRMWARE; not observed on hardware).
 - OPP and OTP are checked in the main loop of the screens only; they are not checked while the settings menu is open.
 - The alarm and the flag are cleared only when a front-panel key is down (the key scan runs from TIM3; clear at `0x08009328` to `0x0800933C`, which also stops the tone). No serial register clears a trip or reads one back.
 - A remote ON (register 0x08) after a trip re-enables the output; nothing on that path reads the trip flags. MEASURED: after an OVP trip a later remote ON worked. If the fault persists it trips again.
@@ -396,11 +401,19 @@ MEASURED: both cut-offs are silent. The supply did not beep (the user confirmed)
 
 FIRMWARE, plus MEASURED where stated.
 
-The supply keeps its settings in an external I2C EEPROM (device address `0xA0 | ((addr >> 8) << 1)`; a 24Cxx-class part, INFERRED from that addressing). The internal flash is never programmed (the image contains no flash unlock key; hand check of the disassembly). The EEPROM byte writer (`0x08000384`) sends start, device byte, address, data and stop, then waits 10 ms. It reads and compares nothing before writing. Addresses are fixed. There is no wear levelling and no ring buffer.
+The supply keeps its settings in an external I2C EEPROM (device address `0xA0 | ((addr >> 8) << 1)`). The part is a 24C02, 256 bytes, with SDA on PA11 and SCL on PA12 (MEASURED: identified and probed on the board, 2026-11-16). PA11 and PA12 have no I2C function on the GD32F303 (they are its USB pins, unused here because a CH340 handles USB); the firmware bit-bangs the bus on plain GPIO, driving the pins through their output bits and timing each bit in software (FIRMWARE), which is why SCL runs at about 109 kHz rather than a standard rate. The internal flash is never programmed (the image contains no flash unlock key; hand check of the disassembly). The EEPROM byte writer (`0x08000384`) sends start, device byte, address, data and stop, then waits 10 ms. It reads and compares nothing before writing. Addresses are fixed. There is no wear levelling and no ring buffer.
 
 Every frame saves the cursor field. The flag set by the parser at `0x0800090C` is the same flag the encoder sets when the knob turns (`0x20000216`; the other direction is `0x20000217`). The screen loops check it on every pass (`0x08001330`, called from `0x0800274C` and `0x08007744`; Chinese: `0x080066AC`). When it is set, the loop writes the field under the cursor (`0x2000011C`) and clears it. This happens for every valid frame, including status queries (ID 0xFF) and unused IDs.
 
-Code evidence that a status query sets the flag (FIRMWARE, checked by hand): after the checksum and the tail pass, the instructions at `0x0800090C` to `0x08000910` store 1 to `0x20000216`. That happens before the ID is read at `0x08000912` and dispatched, so the 0xFF query sets the flag as well. The query case at `0x08000EC0` only sets the reply-pending flag `0x20000207`. The main-loop save (`0x08001DEE` calling `0x08001F86`) writes the field under the cursor whenever the flag is set. The EEPROM writes themselves were not observed on the hardware; that would need a probe on the EEPROM's I2C lines (section 15).
+Code evidence that a status query sets the flag (FIRMWARE, checked by hand): after the checksum and the tail pass, the instructions at `0x0800090C` to `0x08000910` store 1 to `0x20000216`. That happens before the ID is read at `0x08000912` and dispatched, so the 0xFF query sets the flag as well. The query case at `0x08000EC0` only sets the reply-pending flag `0x20000207`. The main-loop save (`0x08001DEE` calling `0x08001F86`) writes the field under the cursor whenever the flag is set.
+
+On the I2C bus (MEASURED, 2026-11-16, unmodified V1.4.4, Digital screen, cursor on V-SET, VSET 5.00 V; SDA on PA11, SCL on PA12; SCL ran at about 109 kHz):
+
+- With no frames, the bus stayed quiet for the whole 6.5 s record.
+- One status query: two write transactions to device `0xA0` (7-bit `0x50`), address `0x04` data `0x01`, then address `0x05` data `0xF4` (VSET 500 = 5.00 V, big-endian), 10.28 ms apart. No read before the write.
+- Ten status queries at 10 Hz: twenty writes, the same two bytes each time. Two of the ten pairs came 3.36 ms and 5.50 ms apart instead of about 10.3 ms: the 10 ms wait after a write was cut short, as the code predicts (`0x0800D36C` shares SysTick with the TIM3 handler). The EEPROM acknowledged every write, so on this unit its write cycle had ended within about 3 ms; a slower part would not answer and the second byte would be lost (INFERRED; 24Cxx parts allow up to 5 or 10 ms).
+- `set --ocp` with an unchanged OCP: V-SET (`0x04`/`0x05`) was rewritten, OCP (`0x0A`/`0x0B`) was not. A setting frame saves the field under the cursor, not the field it sets. The three frames the command sent gave two write pairs: a frame that arrives while a save is running only sets the flag that the save then clears.
+- With the firmware patch in `firmware/` (V1.4.4E, same day, same set-up), MEASURED: ten status queries produced no I2C traffic at all; an unchanged VSET frame produced two reads and no write; a VSET change of 10 mV produced one write of the changed byte (0x05) and a matching read-back 10.28 ms later.
 
 | Screen and cursor | Written per frame |
 |---|---|
@@ -413,7 +426,7 @@ Code evidence that a status query sets the flag (FIRMWARE, checked by hand): aft
 
 Cursor range: on the Digital and Waveform screens the knob clamps the cursor to 0 to 6; the boot cursor is 0 (V-SET) (`0x0800E18A`). Cursor 6 is the DATA (CRL) box: with it selected, a frame saves nothing (`0x08001F8A`). On the Chinese screen the boot cursor is 6.
 
-Wear, derived: with the cursor on V-SET (the default), each frame rewrites two bytes at EEPROM 0x04 and 0x05, 20 ms of main-loop time. Queries are frames too. The vendor PC app polls every 100 ms (VENDOR: PC app V1.2): about 10 writes per second, about 1 million writes in about 28 hours. 24Cxx parts are typically rated for about 1 million cycles; the actual part and its rating are not known (the rate is INFERRED, the code path is FIRMWARE). The write does not block reception, but it stalls the screen.
+Wear, derived: with the cursor on V-SET (the default), each frame rewrites two bytes at EEPROM 0x04 and 0x05, 20 ms of main-loop time. Queries are frames too. The vendor PC app polls every 100 ms (VENDOR: PC app V1.2): about 10 writes per second, about 1 million writes in about 28 hours. 24Cxx parts are typically rated for about 1 million cycles; the actual part and its rating are not known (one write pair per query is MEASURED at 10 Hz, the rest of the rate is derived; the code path is FIRMWARE). The write does not block reception, but it stalls the screen.
 
 Tip (FIRMWARE-derived): before a long automated session, select the DATA box on the front panel (cursor 6) so that frames write nothing. Do not turn the knob while DATA is selected: that clears the Ah, Wh and time statistics (VENDOR manual). The consequence is that nothing sent over serial is then saved on a power cycle, which is the intended effect.
 
@@ -430,13 +443,13 @@ FIRMWARE (defaults `0x0800D9F0` to `0x0800DE3E`, loader `0x0800DE40`). Multi-byt
 | 0x02 | OPP |
 | 0x03 | OTP |
 | 0x04 to 0x0F | VSET, ISET, OVP, OCP, DELAY, REV (2 bytes each) |
-| 0x10, 0x11 | two values not reachable from serial (`0x20000103`, `0x20000067`; meaning unknown) |
+| 0x10, 0x11 | two values loaded at boot into `0x20000103` and `0x20000067` (defaults 0 and 10) and written back only by the defaults routine; nothing else uses them in V1.4.4 |
 | 0x12 | magic `0x43` |
 | 0x13 | current filter |
 | 0x14 | factory mode |
 | 0x15 to 0x20 | factory table |
-| 0x23, 0x24 | a value not reachable from serial (`0x2000003A`; meaning unknown) |
-| 0x25 to 0x30 | voltage and current calibration |
+| 0x23, 0x24 | current divisor K (`0x2000003A`, default 1000): scales both the reported current (INA226) and the current OCP uses (ADC); set by the settings menu's current calibration, which assumes exactly 10 A and accepts 951 to 1049 |
+| 0x25 to 0x30 | calibration gains and offsets, in this order: voltage reference PWM, ADC voltage for OVP (0x28 to 0x2A), ADC current for OCP, current reference PWM (0x2E to 0x30) |
 | 0x32 | key beep |
 | 0x33 | CC first |
 | 0x3B | selected list |
@@ -466,13 +479,13 @@ The cursor, the screen and the settings cannot be read back either.
 
 FIRMWARE. Entering the on-device settings menu has these effects:
 
-- the output is switched off once (`0x08003AFE` to `0x08003B06`);
+- the output is switched off once, and the reference PWMs are set to 0 for the voltage and 1000 counts (about 2.5 A) for the current (`0x08003AFE` to `0x08003B16`);
 - Vout, Iout and Pout are no longer refreshed, so a status reply carries frozen values (`0x0800C1CE`);
-- regulation PWM updates are skipped and pin PB13 (an output discharge, INFERRED) is forced low (`0x0800B2F4`);
+- regulation PWM updates are skipped. Pin PB13 (an output discharge, INFERRED) is driven high by the output-off path, which runs while the output is off in the menu (`0x0800BE6A` to `0x0800C0FA`); it is forced low only while the output is switched on with the menu open (`0x0800B2F4` to `0x0800B300`). An earlier version of this document said it was forced low in the menu;
 - OPP and OTP are not checked (the main loop runs only the menu routine);
 - OVP and OCP in the 1 kHz slot stay active;
 - serial frames are still accepted and acknowledged. A frame only redraws, with no EEPROM write.
-- a remote ON (0x08) still drives the output-enable pin on. With regulation frozen and OPP/OTP unchecked this is a hazard (code FIRMWARE, effect INFERRED). A host cannot detect that the menu is open (frozen values look like steady ones), so do not switch the output on from serial while someone may be in the settings menu.
+- a remote ON (0x08) still drives the output-enable pin on. The references then stay at about 0 V and 2.5 A, so the output should stay near 0 V, except during the menu's calibration steps, which set 1 V or 30 V, and 3 V with a 12 A limit (INFERRED from the code). With regulation frozen and OPP/OTP unchecked this is still a hazard (code FIRMWARE, effect INFERRED). A host cannot detect that the menu is open (frozen values look like steady ones), so do not switch the output on from serial while someone may be in the settings menu.
 - on exit the menu saves OPP, OTP, CC first and the other settings (`0x08004592` to `0x080045D4`).
 
 ## 11. Timing recommendations for hosts
@@ -622,6 +635,7 @@ One serial error was seen: a WriteFile "access denied" (PermissionError 13) whil
 | The firmware checks no range (section 6). | Every value is converted and checked against the front-panel range before anything is sent. Out-of-range values are refused. Setpoints are rounded to 10 mV and 10 mA and the result says what was sent. OPP must be a multiple of 10 W (10 to 310) and OTP 60, 70, 80, 90 or 100 C. OVP and OCP never go below the front-panel minimums (0.50 V, 0.10 A). |
 | Unknown IDs are acknowledged but still write the EEPROM; wrong values can be dangerous. | `raw` refuses unknown IDs and out-of-range data unless `--unsafe` is given, and routes documented registers through the same guarded paths as the other commands. |
 | An OVP at or near VSET trips on the step overshoot (section 7). | The tool requires `OVP >= VSET + max(0.2 V, 1.5 %)`, checked against the values given and against the ones it sent last. OCP is warned about when it is not above ISET by `max(0.05 A, 2 %)`. |
+| With VSET at 0.30 V or below the reply hides an outside voltage on the terminals (section 5.2), while OVP sees it (section 7). | While a VSET it sent last is that low, `status` adds a `vout_note` (for the Digital VSET, or the selected list's when the selection is known), and an OVP of that group lower than the one in force (or below 30.50 V when that one is unknown) is refused; a list selection is checked the same way against every list that may be in force. When the same call raises VSET above 0.30 V and the output is off, the tool first sends VSET 0.31 V (the lowest value that ends the hold), waits 0.75 s for fresh readings (Vout is read every 100 ms and smoothed), and then sends the OVP before the new VSET as usual; with the output on it refuses, and VSET is raised to 0.31 V in a call of its own first, with the ISET wanted (the step would otherwise run under the ISET and OCP in force). A low VSET set on the front panel, or restored by a power cycle, is not known to the tool. |
 | OVP and OCP are compared with the terminal values with the output off too. | A new OVP or OCP below what the terminals show now (plus a margin) is sent after the setpoints, once the output has come down. If the output is on and the new value would trip it (it is not accompanied by a lower setpoint), the call is refused. OPP must be above the present power and OTP above the present temperature (margins 5 W and 5 C). |
 | Order of frames matters. | Within one call: OPP, OTP, CC priority, then OVP and OCP that are above what the terminals show, then VSET, ISET, DELAY, REV and cut-off current. Lowering VSET and OVP together, or ISET and OCP together, with the output on works without a trip (MEASURED). |
 | The supply cannot report its settings. | The tool records every value it sends and shows it with the status (`last_sent`). Changes that should be visible on the output (VSET with the output on, ON, OFF) are checked against the readback. |
@@ -644,6 +658,7 @@ One serial error was seen: a WriteFile "access denied" (PermissionError 13) whil
 | Do not poll fast for long. | Every frame writes the EEPROM (about 10 writes per second at 10 Hz on V-SET). |
 | Do not switch the output on while the settings menu is open. | Regulation is frozen and OPP/OTP are not checked. |
 | Treat a drop of byte 12 to 0 as a possible trip or cut-off. | It is the only sign a host gets, and cut-offs of the Chinese screen are silent. |
+| With VSET at 0.30 V or below, do not rely on Vout to show a voltage on the terminals. | The reply then discards readings above VSET + 30 mV, while OVP (another sensor) sees the real voltage (sections 5.2 and 7). |
 | Keep CC first (the default) when an OCP close to ISET is set. | With CV first the switch-on current overshot ISET by about 60 % (MEASURED); OCP needs 100 ms, but a close OCP could trip. |
 | Connect a capacitive or inductive load before switching the output on (vendor manual). | Connecting such a load to an output that is already on causes a large current surge. |
 
@@ -651,15 +666,13 @@ One serial error was seen: a WriteFile "access denied" (PermissionError 13) whil
 
 | Question | Notes |
 |---|---|
-| What does the CC-flag ADC channel sense, and why does byte 11 read 1 with the output off? | Byte 11 is now MEASURED as 0 in CV under load and 1 in CC under load (section 5.3). The reason for the 1 with the output off is still INFERRED. |
-| Can the second ADC gate on the output-enable pin hold the output off in normal use (for example a high input voltage), so that byte 12 reads 1 while the output is dead? | FIRMWARE shows the gate; its sense point is unknown. |
-| What happens to the PWM for VSET or ISET above 3000 and 1010 (saturate or wrap)? | Do not test. The host clamps. |
-| What is the EEPROM part size and rating? | Decides what an out-of-bounds list save does and the real wear budget. Not confirmed that each poll causes an I2C burst (scope SCL/SDA or look for display stalls). |
-| What is the exact HSE frequency and MCU part? | The baud-rate divisor assumes an 8 MHz crystal (INFERRED). The firmware uses more than 48 KB of RAM, so the part is not a genuine 48 KB device. |
+| What exactly is behind the CC flag (PB1, ADC channel 9), and does byte 11 read 0 with the output off when CV first is set? | Byte 11 is MEASURED as 0 in CV under load and 1 in CC under load (section 5.3). PB1 is probably the CC error amplifier's output (INFERRED); the CV-first prediction in section 5.3 is untested. |
+| What node does PA7 (ADC channel 7) sense, and what does PC6 switch? | The gate keeps PC6 off while the PA7 node is below about 16 V (section 5.4). If PA7 senses the DC5525 jack, the gate is a DC-input enable that stays off on Type-C; if it senses the bus feeding the buck, it is an under-voltage lockout. Needs a probe (`firmware/BOARD.md`). |
+| What do PB12 (on below 0.50 V out) and PB14 (on between 3.00 and 10.00 V out) switch? | The thresholds are FIRMWARE; the hardware is not traced (`firmware/BOARD.md`). |
+| What happens to the PWM for VSET or ISET above 3000 and 1010? | FIRMWARE arithmetic: the compare value saturates (100 % duty) up to about raw VSET 21813 / ISET 20535, then wraps through a 16-bit truncation (`0x0800B638`). The effect on the hardware is untested. Do not test. The host clamps. |
+| What is the EEPROM's rated write endurance? | The part is a 24C02, 256 bytes (section 9); its maker, and so its rated cycles (typically 100k to 1M per byte), is not known. That each poll causes an I2C write burst is MEASURED (section 9). |
+| What is the exact HSE frequency? | The clock set-up runs the PLL at x9 from the crystal, undivided (`0x0800AC90`); since the 115200 baud link works, the core runs at 72 MHz and the crystal is 8 MHz (INFERRED; read its marking). The MCU itself is now known: a GD32F303RET6 (LQFP64, Cortex-M4F, 512 KB flash, 64 KB SRAM; identified on the board, 2026-11-16), which fits the firmware's RAM use of about 52 KB. The firmware is built on the STM32F10x standard peripheral library (the GD32F303 keeps that peripheral register layout) and runs the core at 72 MHz, below the part's 120 MHz maximum (FIRMWARE). |
 | Exact worst-case query latency, including the time the TIM3 handler spends before the reply (a held key adds a 1 ms delay). | Estimate: about 51 ms. |
-| What does the discharge pin do when the output is switched on with the menu open? | Role INFERRED. |
-| What are the values at EEPROM 0x10, 0x11 and 0x23/0x24? | Not reachable from serial; not traced. |
 | Exact mapping of colour IDs 0x53 and 0x54 to EEPROM slots. | Does not matter for the protocol. |
 | Why did every CC setting deliver about 13.5 mA less than ISET on this unit? | It was a MEASURED constant offset before the user calibrated the current on the front panel; after the calibration the setting is inside the vendor 0.1 % + 5 mA from 0.05 A to 5 A (section 12.4). The tool sent the right raw value throughout and cannot calibrate (no serial command); if the current is off, calibrate on the front panel. |
-| Do status queries and other frames write the EEPROM on the real supply? | Code evidence only (section 9). Needs a probe on the EEPROM's I2C lines. |
 | OCP, OPP and OTP trips, the settings-menu effects, currents above 5 A, powers above about 20 W, the DC5525 input, and CC accuracy at output voltages other than about 3 V. | Not verified on hardware yet (see "Hardware status"). |

@@ -132,7 +132,9 @@ def eeprom_warning(frames, rate_per_h):
     return ('every frame (status queries too) makes the supply rewrite the setting under its front-panel cursor in '
             'its EEPROM (firmware 1.4.4, no wear levelling): %s at about %.0f/h; EEPROM cells last about 1e6 writes. '
             'Select the DATA (CRL) box on the Digital/Waveform screen during long runs (nothing is saved then), or '
-            'poll less often' % ('%d frames planned' % frames if frames is not None else 'unbounded', rate_per_h))
+            'poll less often. (Vendor firmware 1.4.4; a supply flashed with the patch in the firmware/ folder of '
+            'openaxpp300s, menu title "(1.4.4E)", saves nothing for queries.)'
+            % ('%d frames planned' % frames if frames is not None else 'unbounded', rate_per_h))
 
 
 def _query_warning(every, duration):

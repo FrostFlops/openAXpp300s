@@ -67,14 +67,18 @@ def sent_path():
     return _path('last_sent.json')
 
 
-def record_sent(port, key, value, raw, t=None):
+def record_sent(port, key, value, raw, t=None, extra=None):
+    """Record a value sent; extra: more fields for this record (e.g. hold_ended)."""
     with _file_lock('last_sent'):
         try:
             d = read_json(sent_path(), {}, strict=True) or {}
         except StateFileError:
             os.replace(sent_path(), sent_path() + '.corrupt')     # keep it for inspection, start a fresh record
             d = {}
-        d.setdefault(port_key(port), {})[key] = {'value': value, 'raw': raw, 't': round(t or time.time(), 3)}
+        rec = {'value': value, 'raw': raw, 't': round(t or time.time(), 3)}
+        if extra:
+            rec.update(extra)
+        d.setdefault(port_key(port), {})[key] = rec
         write_json(sent_path(), d)
 
 

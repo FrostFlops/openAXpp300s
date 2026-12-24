@@ -9,6 +9,7 @@ fixture) instead of sleeping where the CLI allows it.
 from __future__ import annotations
 
 import csv
+import functools
 import json
 import os
 import subprocess
@@ -19,8 +20,8 @@ import time
 import pytest
 
 from conftest import ROOT, run_cli_proc
+from openaxpp300s import device, sim, state
 from openaxpp300s import protocol as P
-from openaxpp300s import sim, state
 
 VENDOR_HEADER = '电压(V),电流(A),时间(S)'
 VENDOR_TEMPLATE = os.path.join(ROOT, 'Vendor', '序列模板.csv')
@@ -366,6 +367,285 @@ def test_set_refuses_ocp_below_the_present_current(cli, clock, simstate):
     assert code == 7 and err(docs)['code'] == 'UNSAFE_OPERATION'
     st = simstate()
     assert st['ocp'] == 1050 and st['alarm'] is None and st['on_cmd'] is True
+
+
+# ------------------------------------------------------------------ low VSET: the supply hides outside voltages
+# Firmware V1.4.4 drops a voltage reading above VSET + 30 mV while VSET is 0.30 V or below and repeats the last one
+# it accepted; its OVP compares another sensor and sees the real voltage (docs/PROTOCOL.md 5.2 and 7). The virtual
+# supply models both (with the 100 ms read cadence), and ext_v puts a battery on the terminals.
+
+def hidden_battery(cli, simstate, ext_v=3.7, ovp='10'):
+    """VSET 0.20 V (and OVP, unless ovp is None) sent by the tool, output off, then a battery of ext_v."""
+    args = ['set', '--voltage', '0.2'] + ([] if ovp is None else ['--ovp', ovp])
+    assert cli(*args)[0] == 0
+    simstate(ext_v=ext_v)
+    time.sleep(sim.READ_PERIOD + 0.01)        # the next Vout read is made under the new VSET
+
+
+def audit_frames(simstate):
+    """[(t, id, data)] of every valid frame the virtual supply received, in order."""
+    return [(e['t'], f['id'], f.get('data')) for e in simstate()['audit'] for f in e['frames'] if 'dropped' not in f]
+
+
+def gap_after(frames_, match):
+    """Seconds from the first frame matching `match` (id, data) to the frame after it."""
+    k = next(i for i, f in enumerate(frames_) if (f[1], f[2]) == match)
+    return frames_[k + 1][0] - frames_[k][0]
+
+
+def test_sim_low_vset_hides_an_outside_voltage_and_status_says_so(cli, simstate):
+    hidden_battery(cli, simstate)
+    code, docs = cli('status')
+    d = docs[-1]
+    assert code == 0 and d['vout_v'] == 0.0                       # the 3.7 V battery does not show
+    assert 'Digital VSET 0.2 V (as sent last) is 0.30 V or below' in d['vout_note']
+    assert simstate()['alarm'] is None                             # OVP 10 V is above it
+    assert cli('set', '--voltage', '5')[0] == 0                    # VSET above 0.30 V: the reading is live again
+    time.sleep(0.11)                                               # ... from the next 100 ms read on
+    d = cli('status')[1][-1]
+    assert d['vout_v'] == pytest.approx(3.7, abs=0.01) and 'vout_note' not in d
+
+
+def test_set_refuses_lowering_ovp_while_the_reading_hides_the_terminals(cli, simstate):
+    hidden_battery(cli, simstate)
+    code, docs = cli('set', '--ovp', '1')
+    e = err(docs)
+    assert code == 7 and e['code'] == 'UNSAFE_OPERATION' and '0.30 V or below' in e['message'], e
+    assert 'set --voltage 0.31 --ovp 1' in e['hint'] and '10 V' in e['hint']
+    assert 'sent' not in e                                          # refused before any setting frame
+    st = simstate()
+    assert st['ovp'] == 1000 and st['alarm'] is None                # without the guard: an OVP trip
+
+
+def test_set_raising_ovp_or_the_maximum_while_the_reading_hides_the_terminals(cli, simstate):
+    hidden_battery(cli, simstate)
+    code, docs = cli('set', '--ovp', '12')
+    st = simstate()
+    assert code == 0 and keys(docs[-1]) == ['ovp'] and st['ovp'] == 1200 and st['alarm'] is None
+    assert cli('set', '--ovp', '20')[0] == 0                        # above the 12 V in force: fine
+    assert cli('set', '--ovp', '11')[0] == 7                        # below it: cannot be checked
+    assert simstate()['ovp'] == 2000 and simstate()['alarm'] is None
+
+
+def test_set_maximum_ovp_is_accepted_when_the_ovp_in_force_is_unknown(cli, simstate):
+    hidden_battery(cli, simstate, ovp=None)                         # the OVP in force is unknown to the tool
+    assert cli('set', '--ovp', '20')[0] == 7
+    code, docs = cli('set', '--ovp', '30.5')                        # the maximum cannot be below any voltage
+    assert code == 0 and simstate()['ovp'] == 3050 and simstate()['alarm'] is None
+
+
+def test_set_ovp_with_a_vset_above_the_hold_ends_the_hold_first(cli, simstate):
+    hidden_battery(cli, simstate)
+    code, docs = cli('set', '--voltage', '5', '--ovp', '6')
+    d = docs[-1]
+    assert code == 0, d
+    assert keys(d) == ['voltage', 'ovp', 'voltage']                 # 0.31 V step, then OVP before the rise
+    assert d['sent'][0]['value'] == 0.31 and 'intermediate' in d['sent'][0]['note']
+    assert d['sent'][2]['value'] == 5.0
+    assert gap_after(audit_frames(simstate), (0x00, 31)) >= 0.7    # waited for fresh readings before the next frame
+    st = simstate()
+    assert st['vset'] == 500 and st['ovp'] == 600 and st['alarm'] is None
+
+
+@pytest.mark.parametrize('prev', [None, '10'])
+def test_set_raising_vset_from_the_hold_with_the_output_on_cannot_trip_an_unknown_ovp(cli, clock, simstate, prev):
+    """The OVP in force is 3 V, set on the front panel (prev None: the tool never sent one; '10': it sent 10 V, then
+    the front panel lowered it). With the output on, raising VSET to 5 V with OVP 6 V must not let the output pass
+    3 V first: the call is refused, and the hint's route (VSET 0.31 V on its own, then the call again) works."""
+    clock.jump_on(2.0)
+    hidden_battery(cli, simstate, ext_v=0.0, ovp=prev)
+    simstate(ovp=300)
+    assert cli('on')[0] == 0
+    code, docs = cli('set', '--voltage', '5', '--ovp', '6')
+    e = err(docs)
+    assert code == 7 and e['code'] == 'UNSAFE_OPERATION' and 'sent' not in e, e
+    assert 'set --voltage 0.31' in e['hint'] and 'output on' in e['hint']
+    st = simstate()
+    assert st['alarm'] is None and st['vset'] == 20 and st['on_cmd'] is True
+    assert cli('set', '--voltage', '0.31')[0] == 0                 # the hint: out of the hold on its own
+    code, docs = cli('set', '--voltage', '5', '--ovp', '6')
+    assert code == 0 and keys(docs[-1]) == ['ovp', 'voltage'], docs[-1]
+    st = simstate()
+    assert st['alarm'] is None and st['ovp'] == 600 and st['vset'] == 500 and st['on_cmd'] is True
+
+
+def test_list_raising_vset_from_the_hold_with_the_output_on_cannot_trip_an_unknown_ovp(cli, clock, simstate):
+    clock.jump_on(2.0)
+    simstate(screen='chinese')
+    assert cli('list', 'select', '1')[0] == 0
+    assert cli('list', 'set', '1', '--voltage', '0.2')[0] == 0      # list 1 OVP unknown to the tool
+    st = simstate()
+    st['lists'][1]['ovp'] = 300                                      # 3 V, set on the front panel
+    simstate(lists=st['lists'])
+    assert cli('on')[0] == 0
+    code, docs = cli('list', 'set', '1', '--voltage', '5', '--ovp', '6')
+    e = err(docs)
+    assert code == 7 and 'list set 1 --voltage 0.31' in e['hint'], e
+    assert cli('list', 'set', '1', '--voltage', '0.31')[0] == 0
+    code, docs = cli('list', 'set', '1', '--voltage', '5', '--ovp', '6')
+    assert code == 0 and keys(docs[-1]) == ['list1_ovp', 'list1_voltage'], docs[-1]
+    st = simstate()
+    assert st['alarm'] is None and st['lists'][1]['ovp'] == 600 and st['lists'][1]['v'] == 500
+
+
+def test_set_raising_vset_from_the_hold_with_the_output_on_cannot_trip_an_ocp_fuse(cli, clock, simstate):
+    """OCP 1.2 A below the ISET in force, into 0.2 ohm at 0.2 V (1 A): a 0.31 V step under that ISET would draw 1.55 A
+    and trip OCP, so with the output on the tool does not take that step itself."""
+    clock.jump_on(2.0)
+    simstate(load_ohm=0.2)
+    assert cli('set', '--voltage', '0.2', '--ovp', '10', '--ocp', '1.2')[0] == 0
+    assert cli('on')[0] == 0
+    code, docs = cli('set', '--voltage', '5', '--ovp', '6', '--current', '0.5')
+    assert code == 7 and 'sent' not in err(docs)
+    st = simstate()
+    assert st['alarm'] is None and st['vset'] == 20 and st['on_cmd'] is True
+
+
+def test_set_ocp_fuse_hint_followed_literally_does_not_trip(cli, clock, simstate):
+    clock.jump_on(2.0)
+    simstate(load_ohm=0.2)
+    assert cli('set', '--voltage', '0.2', '--ovp', '10', '--ocp', '1.2')[0] == 0
+    assert cli('on')[0] == 0
+    code, docs = cli('set', '--voltage', '5', '--ovp', '6', '--current', '0.5')
+    hint = err(docs)['hint']
+    assert code == 7 and '"set --voltage 0.31 --current 0.5"' in hint, hint
+    assert cli('set', '--voltage', '0.31', '--current', '0.5')[0] == 0     # the hint, as given
+    assert simstate()['alarm'] is None
+    assert cli('set', '--voltage', '5', '--ovp', '6', '--current', '0.5')[0] == 0
+    st = simstate()
+    assert st['alarm'] is None and st['vset'] == 500 and st['ovp'] == 600 and st['iset'] == 50
+
+
+def test_set_keeps_the_fresh_reading_wait_over_a_second_quick_vset(cli, simstate):
+    """VSET leaves the hold (0.2 -> 5 V) and changes again at once (6 V): the readings are still not fresh, so a
+    lowered OVP right after must wait, measured from the last VSET frame."""
+    hidden_battery(cli, simstate, ext_v=0.0)
+    assert cli('set', '--voltage', '5')[0] == 0
+    assert cli('set', '--voltage', '6')[0] == 0
+    assert state.last_sent('SIM')['voltage'].get('hold_ended') is True
+    assert cli('set', '--ovp', '6.5')[0] == 0
+    fr = audit_frames(simstate)
+    t_v = [t for t, i, d in fr if (i, d) == (0x00, 600)][-1]
+    t_ovp = [t for t, i, d in fr if (i, d) == (0x02, 650)][-1]
+    t_q = max(t for t, i, d in fr if i == P.QUERY_ID and t_v < t < t_ovp)
+    assert t_q - t_v >= 0.7
+
+
+def test_set_lift_does_not_send_a_requested_vset_of_031_twice(cli, simstate):
+    hidden_battery(cli, simstate, ext_v=0.0)
+    code, docs = cli('set', '--voltage', '0.31', '--ovp', '1')     # the hint's own recipe, output off
+    d = docs[-1]
+    assert code == 0, d
+    assert [(s['key'], s['value']) for s in d['sent']] == [('voltage', 0.31), ('ovp', 1.0)]
+    assert simstate()['alarm'] is None
+
+
+def test_set_hint_for_the_minimum_ovp_is_a_workable_recipe(cli, simstate):
+    hidden_battery(cli, simstate, ext_v=0.0)
+    code, docs = cli('set', '--ovp', '0.5')
+    e = err(docs)
+    assert code == 7 and 'set --voltage 0.31 --ovp 0.51' in e['hint'] and 'and the OVP to 0.5 V' in e['hint'], e
+    assert cli('set', '--voltage', '0.31', '--ovp', '0.51')[0] == 0
+    assert cli('set', '--voltage', '0.3', '--ovp', '0.5')[0] == 0
+    st = simstate()
+    assert st['vset'] == 30 and st['ovp'] == 50 and st['alarm'] is None
+
+
+def test_list_select_waits_for_a_fresh_reading_after_the_hold_ended(cli, simstate):
+    simstate(screen='chinese')
+    assert cli('list', 'select', '0')[0] == 0
+    assert cli('list', 'set', '0', '--voltage', '0.2', '--ovp', '10')[0] == 0
+    assert cli('list', 'set', '1', '--voltage', '5', '--ovp', '20')[0] == 0
+    assert cli('list', 'set', '0', '--voltage', '5')[0] == 0       # list 0 (in force) leaves the hold
+    assert cli('list', 'select', '1')[0] == 0
+    fr = audit_frames(simstate)
+    t_v = [t for t, i, d in fr if (i, d) == (0x0A, 500)][-1]        # list 0 VSET 5 V
+    t_sel = [t for t, i, d in fr if (i, d) == (0x09, 1)][-1]
+    t_q = max(t for t, i, d in fr if i == P.QUERY_ID and t_v < t < t_sel)
+    assert t_q - t_v >= 0.7                                         # the check used a fresh reading
+
+
+def test_set_ovp_below_a_hidden_battery_is_not_applied_instead_of_tripping(cli, simstate, monkeypatch):
+    monkeypatch.setattr(device.Supply, '_wait_below', functools.partialmethod(device.Supply._wait_below,
+                                                                              timeout=0.5))
+    hidden_battery(cli, simstate)
+    code, docs = cli('set', '--voltage', '2', '--ovp', '3')       # the battery is at 3.7 V
+    e = err(docs)
+    assert code == 5 and e['code'] == 'NOT_APPLIED' and '3.7' in e['message'], e
+    assert [(s['key'], s['value']) for s in e['sent']] == [('voltage', 0.31), ('voltage', 2.0)]
+    st = simstate()
+    assert st['vset'] == 200 and st['ovp'] == 1000 and st['alarm'] is None
+
+
+def test_set_waits_for_a_fresh_reading_after_a_recent_vset_change(cli, simstate):
+    assert cli('set', '--voltage', '5', '--ovp', '10')[0] == 0
+    assert cli('set', '--ovp', '6')[0] == 0                        # another process could have just changed VSET
+    fr = audit_frames(simstate)
+    t_v = [t for t, i, d in fr if (i, d) == (0x00, 500)][-1]
+    t_q = [t for t, i, d in fr if i == P.QUERY_ID and t > t_v]
+    t_ovp = [t for t, i, d in fr if (i, d) == (0x02, 600)][-1]
+    assert max(t for t in t_q if t < t_ovp) - t_v >= 0.7           # the query the OVP check used was fresh
+
+
+def test_set_refuses_a_list_ovp_while_the_selected_list_hides_the_terminals(cli, simstate):
+    simstate(screen='chinese')
+    assert cli('list', 'select', '0')[0] == 0
+    assert cli('list', 'set', '0', '--voltage', '0.2', '--ovp', '10')[0] == 0
+    simstate(ext_v=3.7)
+    assert 'list 0 VSET 0.2 V (selected)' in cli('status')[1][-1]['vout_note']
+    code, docs = cli('list', 'set', '0', '--ovp', '1')
+    e = err(docs)
+    assert code == 7 and e['code'] == 'UNSAFE_OPERATION' and 'list 0 OVP 1 V' in e['message'], e
+    assert 'list set 0 --voltage 0.31 --ovp 1' in e['hint']
+    st = simstate()
+    assert st['lists'][0]['ovp'] == 1000 and st['alarm'] is None
+
+
+def test_list_select_compares_the_list_ovp_with_the_terminals_with_the_output_off(cli, simstate):
+    simstate(screen='chinese', ext_v=3.7)                          # list 0 (5 V) in force: the reading is live
+    assert cli('list', 'select', '0')[0] == 0
+    assert cli('list', 'set', '1', '--voltage', '2', '--ovp', '3')[0] == 0    # list 1 is not in force yet
+    code, docs = cli('list', 'select', '1')
+    e = err(docs)
+    assert code == 7 and e['code'] == 'UNSAFE_OPERATION' and 'terminals show now (3.7 V)' in e['message'], e
+    assert 'come down after OFF' in e['hint']
+    st = simstate()
+    assert st['list_sel'] == 0 and st['alarm'] is None
+
+
+def test_list_select_refuses_when_the_list_in_force_hides_the_terminals(cli, simstate):
+    simstate(screen='chinese')
+    assert cli('list', 'select', '0')[0] == 0
+    assert cli('list', 'set', '0', '--voltage', '0.2', '--ovp', '10')[0] == 0
+    assert cli('list', 'set', '1', '--voltage', '2', '--ovp', '3')[0] == 0
+    simstate(ext_v=3.7)
+    code, docs = cli('list', 'select', '1')
+    e = err(docs)
+    assert code == 7 and e['code'] == 'UNSAFE_OPERATION' and 'cannot be checked' in e['message'], e
+    assert 'list set 0 --voltage 0.31' in e['hint']
+    st = simstate()
+    assert st['list_sel'] == 0 and st['alarm'] is None
+    assert cli('list', 'set', '1', '--ovp', '12')[0] == 0          # an OVP at or above the one in force is fine
+    assert cli('list', 'select', '1')[0] == 0 and simstate()['alarm'] is None
+
+
+@pytest.mark.parametrize('how', ['select', 'set-select', 'raw'])
+def test_list_select_with_the_selection_unknown_checks_every_low_list(cli, simstate, how):
+    """List 2 was set to 0.2 V by the tool and then selected on the front panel: the tool does not know which list
+    is in force, so it must treat list 2 as possibly in force."""
+    simstate(screen='chinese')
+    assert cli('list', 'set', '2', '--voltage', '0.2', '--ovp', '10')[0] == 0
+    assert cli('list', 'set', '3', '--voltage', '2', '--ovp', '3')[0] == 0
+    simstate(list_sel=2, ext_v=3.7)
+    d = cli('status')[1][-1]
+    assert d['vout_v'] == 0.0 and 'vout_note' not in d        # the note does not guess; the guard still applies
+    args = {'select': ('list', 'select', '3'), 'set-select': ('list', 'set', '3', '--ocp', '5', '--select'),
+            'raw': ('raw', '0x09', '3')}[how]
+    code, docs = cli(*args)
+    e = err(docs)
+    assert code == 7 and e['code'] == 'UNSAFE_OPERATION' and 'list 2' in e['message'], e
+    st = simstate()
+    assert st['list_sel'] == 2 and st['alarm'] is None
 
 
 def test_set_respects_bench_limits(cli, simstate):

@@ -14,7 +14,12 @@ OPP with the power and OTP with the temperature. So:
 - a new OVP/OCP must be above what the terminals show now (plus a margin); one that is below (lowering VSET and OVP
   together) is sent after the setpoints, once the output has come down; OPP must be above the present power and OTP
   above the present temperature (with margins);
-- OVP/OCP never go below the front-panel minimums (0.50 V / 0.10 A): 0 trips at once, even with the output off.
+- OVP/OCP never go below the front-panel minimums (0.50 V / 0.10 A): 0 trips at once, even with the output off;
+- while the VSET in force (as sent last) is 0.30 V or below, the supply's voltage reading cannot show a voltage applied
+  to the terminals from outside (the firmware drops readings above VSET + 30 mV; its OVP uses another sensor and
+  still sees it), so an OVP lower than the one in force is refused; with the output off, a call that also raises
+  VSET above 0.30 V first sends VSET 0.31 V (ends the hold), waits for fresh readings and then orders the OVP and the
+  VSET against them as usual; with the output on, the user raises VSET out of the hold first (its own call).
 Bench limits (state/limits.json, `openaxpp300s limits`): voltage-like values (VSET, OVP, list VSET/OVP) and
 current-like values (ISET, OCP, list ISET/OCP) above them are refused, and `output on` / list selection switch the
 output off again at once if the measured voltage exceeds the voltage limit (the front panel may have set anything).
@@ -41,6 +46,20 @@ LONG_WAIT_S = 20.0            # DELAY/REV longer than this: `on` returns after t
 COLOR_SAVE_S = 0.35           # the supply saves all colours to EEPROM in ~210 ms after a colour frame
 OPP_MARGIN_W = 5.0
 OTP_MARGIN_C = 5.0
+VOUT_HOLD_V = 0.30            # firmware V1.4.4: with the VSET in force at or below this, the reply drops Vout readings
+VOUT_HOLD_MARGIN_V = 0.03     # above VSET + 30 mV and repeats the last accepted one (docs/PROTOCOL.md section 5.2)
+VOUT_LIFT_V = 0.31            # the lowest VSET that ends that hold; the output then rises to at most this, below the
+                              # 0.50 V minimum OVP, so the step cannot trip
+VOUT_FRESH_S = 0.75           # after a VSET frame ends the hold: Vout is read only every 100 ms, and the firmware's
+                              # smoothing ((new + 2 x old) / 3 for readings within 100 mV) needs about 7 reads to come
+                              # within about 10 mV of the terminals
+
+
+def vout_hidden(vset):
+    """True when, with this VSET (V) in force, the supply's voltage reading cannot show a voltage applied to the
+    terminals from outside: the firmware drops readings above VSET + 30 mV while VSET is 0.30 V or below. OVP is
+    compared with a separate sensor and still sees such a voltage."""
+    return vset is not None and vset <= VOUT_HOLD_V + 1e-9
 
 
 def v_tolerance(target):
@@ -135,9 +154,17 @@ class Supply:
         return d
 
     def _write(self, reg, raw, value=None):
+        known = self.known() if reg.key == 'list' or reg.key.endswith('voltage') else None
         ans = self._do(lambda s: s.write(reg.reg_id, raw))
         rec_value = P.raw_to_value(reg, raw) if value is None else value
-        state.record_sent(self.port, reg.key, rec_value, raw)
+        extra = None
+        if known is not None:
+            prev = known.get(reg.key) or {}
+            recent = prev.get('hold_ended') and isinstance(prev.get('t'), (int, float)) \
+                and time.time() - prev['t'] < VOUT_FRESH_S
+            if recent or _hold_may_end(known, reg, rec_value):
+                extra = {'hold_ended': True}  # readings in the next VOUT_FRESH_S may still be held ones
+        state.record_sent(self.port, reg.key, rec_value, raw, extra=extra)
         item = {'key': reg.key, 'name': reg.name, 'value': rec_value, 'unit': reg.unit, 'raw': raw,
                 'id': '0x%02X' % reg.reg_id, 'ack': ans['ack'], 'latency_ms': ans['latency_ms']}
         if ans['attempts'] > 1:
@@ -154,6 +181,25 @@ class Supply:
     def known(self):
         """Values this tool sent last (value, raw, t) by register key."""
         return state.last_sent(self.port)
+
+    @staticmethod
+    def vout_hidden_note(known):
+        """A note for the status while a VSET in force, as this tool sent it last, hides outside voltages from the
+        reading (vout_hidden): the Digital VSET, or the selected list's when the selection is known. None otherwise."""
+        found = []
+        kv = _known_value(known, None, 'voltage')
+        if vout_hidden(kv):
+            found.append('Digital VSET %g V' % kv)
+        sel = (known.get('list') or {}).get('value')
+        if isinstance(sel, int) and not isinstance(sel, bool):
+            klv = _known_value(known, sel, 'voltage')
+            if vout_hidden(klv):
+                found.append('list %d VSET %g V (selected)' % (sel, klv))
+        if not found:
+            return None
+        return ('%s (as sent last) %s 0.30 V or below: the supply then drops voltage readings above VSET + 30 mV, so '
+                'vout_v cannot show an outside voltage on the terminals (battery, charged capacitor) that its OVP '
+                'still sees' % (' and '.join(found), 'are' if len(found) > 1 else 'is'))
 
     def _recent_on(self, known=None):
         """Seconds since this tool switched the output on, if that was less than SOFT_START_S ago, else None."""
@@ -239,19 +285,55 @@ class Supply:
                     v, ovp = roles.get('voltage'), roles.get('ovp')
                     self.check_ovp_headroom(g, v[2] if v else None, ovp[2] if ovp else None, known)
                     if v and not ovp and _role_key(g, 'ovp') not in known:
-                        warnings.append('OVP%s is unknown to this tool (never sent by it): if it is not at least %g V '
-                                        'the output trips when it reaches %g V; send --ovp with the voltage'
-                                        % ('' if g is None else ' of list %d' % g, min_ovp(v[2]), v[2]))
+                        warnings.append('%s is unknown to this tool (never sent by it): if it is not at least %g V '
+                                        'the output trips when it reaches %g V; send --ovp with the voltage%s'
+                                        % ('OVP' if g is None else 'list %d OVP' % g, min_ovp(v[2]), v[2],
+                                           ' (at 0.30 V or below the supply hides outside voltages from its reading, '
+                                           'so a lower OVP can no longer be checked once this voltage is in force)'
+                                           if vout_hidden(v[2]) else ''))
                     i = roles.get('current') or _known_item(known, g, 'current')
                     ocp = roles.get('ocp') or _known_item(known, g, 'ocp')
                     if (roles.get('current') or roles.get('ocp')) and i and ocp and ocp[2] < i[2] + ocp_headroom(i[2]):
                         warnings.append('OCP %g A is not above ISET %g A: the output trips (alarm) as soon as a load '
                                         'pulls it into CC; keep OCP >= %g A' % (ocp[2], i[2],
                                                                                  round(i[2] + ocp_headroom(i[2]), 2)))
+                # a lower OVP is checked against the reading: if another process changed the VSET a moment ago, the
+                # reading may still be one the firmware held under the previous VSET
+                recent = []
+                for g, roles in groups.items():
+                    if 'ovp' in roles and _ovp_lowered(roles['ovp'][2], _known_value(known, g, 'ovp')):
+                        recent += [_role_key(g, 'voltage')] + ([] if g is None else ['list'])
+                self._await_fresh_reading(known, recent)
                 before = self.query()
                 self._check_opp_otp(conv, before)
                 on = before['output_on']
-                order, deferred = self._order(conv, groups, before, known)
+                order, deferred, lift = self._order(conv, groups, before, known)
+                if lift:
+                    # the reading hides the terminals and the call raises VSET out of the hold. With the output off,
+                    # end the hold with a step to 0.31 V (nothing reaches the terminals), let the reading become
+                    # fresh, then order everything against it, so a lower OVP still goes out before the rising VSET.
+                    # With the output on, the step would run for VOUT_FRESH_S under the ISET/OCP in force (an OCP
+                    # used as a fuse could trip): the user raises VSET out of the hold first, in its own call.
+                    ko = known.get('output')
+                    if before['output_on'] or (ko and ko.get('value') is True):
+                        g, k = sorted(lift.items(), key=lambda x: -1 if x[0] is None else x[0])[0]
+                        step = ['--%s %g' % (r, conv[_role_key(g, r)][2]) for r in ('current', 'ocp')
+                                if _role_key(g, r) in conv]
+                        raise self._hidden_ovp_error(conv[k][0], conv[k][2], _known_value(known, g, 'voltage'),
+                                                     _known_value(known, g, 'ovp'), False, output_on=True,
+                                                     step_args=' '.join(step))
+                    lifted = {}
+                    for g in sorted(lift, key=lambda x: -1 if x is None else x):
+                        item = self._lift_hold(g, known)
+                        sent.append(item)
+                        lifted[_role_key(g, 'voltage')] = item['raw']
+                    time.sleep(VOUT_FRESH_S)
+                    known = self.known()
+                    before = self.query()
+                    order, deferred, lift = self._order(conv, groups, before, known)
+                    if lift:
+                        raise PP300SError('INTERNAL', 'the low-VSET reading hold was not ended by the 0.31 V step')
+                    order = [k for k in order if lifted.get(k) != conv[k][1]]   # already sent by the step
                 for k in order:
                     reg, raw, val = conv[k]
                     sent.append(self._write(reg, raw, val))
@@ -305,20 +387,35 @@ class Supply:
         return out
 
     def _order(self, conv, groups, st, known):
-        """-> (keys to send now in order, keys to send after the output came down).
+        """-> (keys to send now in order, keys to send after the output came down, groups that need the 0.31 V step
+        that ends the low-VSET reading hold before their OVP can be checked).
 
         OVP/OCP are compared with the measured terminal voltage/current whatever the output flag says (the firmware
         checks them all the time; after OFF the terminals discharge over ~0.3 s, a battery keeps them up). A
-        parameter list that is known not to be the selected one is not compared (its values are not in force)."""
+        parameter list that is known not to be the selected one is not compared (its values are not in force).
+        While the VSET in force (as sent last) hides outside voltages from the reading (vout_hidden), an OVP below
+        the one in force cannot be checked: it is refused, or, when the same call raises that VSET above 0.30 V, its
+        group is returned in `lift` ({group: OVP key}; apply() then ends the hold with a 0.31 V step, with the output
+        off, and calls this again)."""
         rank = {k: i for i, k in enumerate(DIGITAL_ORDER)}
         sel = (known.get('list') or {}).get('value')
-        early, late, deferred = [], [], []
+        early, late, deferred, lift = [], [], [], {}
         for k, (reg, raw, val) in conv.items():
             role = k.split('_', 1)[1] if reg.group is not None else k
             if role in ('ovp', 'ocp'):
                 if reg.group is not None and sel is not None and sel != reg.group:
                     early.append(k)
                     continue
+                if role == 'ovp' and vout_hidden(_known_value(known, reg.group, 'voltage')):
+                    prev = _known_value(known, reg.group, 'ovp')
+                    if _ovp_lowered(val, prev):
+                        target = groups.get(reg.group, {}).get('voltage')
+                        lifts = target is not None and not vout_hidden(target[2])
+                        if lifts and (reg.group is None or sel == reg.group):
+                            lift[reg.group] = k
+                            continue
+                        raise self._hidden_ovp_error(reg, val, _known_value(known, reg.group, 'voltage'), prev,
+                                                     reg.group is not None and sel is None)
                 now = st['vout_v'] if role == 'ovp' else st['iout_a']
                 margin = ovp_margin(now) if role == 'ovp' else ocp_margin(now)
                 if val <= now + margin and reg.group is not None and sel is None:
@@ -351,7 +448,64 @@ class Supply:
             reg = conv[k][0]
             role = k.split('_', 1)[1] if reg.group is not None else k
             return (-1 if reg.group is None else reg.group, rank.get(role, 99))
-        return sorted(early, key=key) + sorted(late, key=key), sorted(deferred, key=key)
+        return sorted(early, key=key) + sorted(late, key=key), sorted(deferred, key=key), lift
+
+    def _lift_hold(self, group, known):
+        """Send VSET 0.31 V for group (None = Digital, n = list n): the lowest VSET that ends the firmware's reading
+        hold. The output can rise to at most 0.31 V, below the 0.50 V minimum OVP."""
+        reg, raw, val = self.convert('voltage' if group is None else 'list%d_voltage' % group, VOUT_LIFT_V)
+        self.check_limits(reg, val)
+        self.check_ovp_headroom(group, val, None, known)
+        item = self._write(reg, raw, val)
+        item['note'] = ('intermediate VSET: ends the low-VSET reading hold so that the OVP can be checked against a '
+                        'fresh reading; the requested VSET follows')
+        return item
+
+    @staticmethod
+    def _await_fresh_reading(known, keys):
+        """Sleep until VOUT_FRESH_S after the newest of these last_sent records (a VSET or the list selection) that
+        may have ended the low-VSET reading hold ('hold_ended'): a reading taken sooner may still be a held one."""
+        ts = [known[k]['t'] for k in keys if (known.get(k) or {}).get('hold_ended')
+              and isinstance(known[k].get('t'), (int, float))]
+        if ts:
+            rest = max(ts) + VOUT_FRESH_S - time.time()
+            if 0 < rest <= VOUT_FRESH_S:
+                time.sleep(rest)
+
+    @staticmethod
+    def _hidden_ovp_error(reg, val, vset, prev, sel_unknown, output_on=False, step_args=''):
+        g = reg.group
+        what = 'OVP' if g is None else 'list %d OVP' % g
+        cmd = 'set' if g is None else 'list set %d' % g
+        if g is None:
+            where = 'the Digital VSET (as sent last) is %g V' % vset
+        else:
+            where = 'list %d VSET (as sent last) is %g V%s' % (
+                g, vset, ', and this list may be the one in force (the selection is unknown to this tool)'
+                if sel_unknown else '')
+        if output_on:
+            hint = ('with the output on, first raise VSET out of the hold on its own: "%s --voltage 0.31%s" (the output '
+                    'rises to 0.31 V%s), then repeat this call; or switch the output off first (then the tool does that '
+                    'step itself)' % (cmd, ' ' + step_args if step_args else '',
+                                      ' with the ISET and OCP given' if '--current' in step_args else
+                                      ' under the ISET in force: an OCP below what the load draws at 0.31 V would '
+                                      'trip, so give the ISET you want in that call'))
+        else:
+            step_ovp = max(val, min_ovp(VOUT_LIFT_V))
+            hint = ('give a VSET above 0.30 V in the same call, e.g. "%s --voltage 0.31 --ovp %g" (with the output '
+                    'off the tool ends the hold first and checks the OVP against a fresh reading; with it on, raise '
+                    'VSET first on its own), then lower the voltage%s again in a second call'
+                    % (cmd, step_ovp, '' if step_ovp == val else ' (and the OVP to %g V)' % val))
+            if sel_unknown:
+                hint = 'send "list select %d" first if list %d is the one in force, then %s' % (g, g, hint)
+        if prev is not None and not output_on:
+            hint += ('; or keep the OVP at or above %g V (the one sent last; this relies on it not having been '
+                     'changed on the front panel)' % prev)
+        return PP300SError('UNSAFE_OPERATION', '%s %g V cannot be checked against the terminals: %s, and at 0.30 V or '
+                           'below the supply drops voltage readings above VSET + 30 mV, so a battery or charged '
+                           'capacitor on the output does not show, while OVP still sees it and could trip%s'
+                           % (what, val, where, '' if prev is not None else
+                              ' (the OVP in force is unknown to this tool)'), hint)
 
     def _wait_below(self, reg, val, timeout=5.0):
         role = 'ovp' if reg.unit == 'V' else 'ocp'
@@ -531,14 +685,41 @@ class Supply:
                 raise PP300SError('UNSAFE_OPERATION', 'the output is on and list %d voltage/OVP are unknown to this '
                                   'tool: on the Chinese screen they take effect at once' % n,
                                   'switch the output off first, or send them: list set %d --voltage V --ovp V' % n)
-            if ko['value'] <= st['vout_v'] + ovp_margin(st['vout_v']):
-                raise PP300SError('UNSAFE_OPERATION', 'list %d OVP %g V is below the present output %g V: '
-                                  'selecting it would trip' % (n, ko['value'], st['vout_v']),
-                                  'switch the output off first')
+        # OVP is compared with the terminals whatever the output state (a battery keeps them up with the output off)
+        if ko is not None and ko['value'] <= st['vout_v'] + ovp_margin(st['vout_v']):
+            raise PP300SError('UNSAFE_OPERATION', 'list %d OVP %g V is not above what the terminals show now (%g V): '
+                              'selecting it would trip' % (n, ko['value'], st['vout_v']),
+                              'switch the output off first' if st['output_on'] else
+                              'wait until the output has come down after OFF ("off" without --no-wait waits for it); '
+                              'if a battery or charged capacitor keeps it up, disconnect it, or raise list %d OVP first'
+                              % n)
+        # the list in force now may hide an outside voltage from that reading: the selected one, or, when the
+        # selection is unknown, any list this tool set to 0.30 V or below
+        for m, why in _lists_maybe_in_force(known):
+            if m == n:
+                continue
+            vs = _known_value(known, m, 'voltage')
+            if not vout_hidden(vs):
+                continue
+            prev = _known_value(known, m, 'ovp')
+            if ko is not None and not _ovp_lowered(ko['value'], prev):
+                continue
+            raise PP300SError('UNSAFE_OPERATION', 'list %d OVP %s cannot be checked against the terminals: list %d (%s) '
+                              'has VSET %g V (as sent last), and at 0.30 V or below the supply drops voltage readings '
+                              'above VSET + 30 mV, so a battery or charged capacitor on the output does not show, while '
+                              'OVP still sees it and could trip'
+                              % (n, 'unknown to this tool' if ko is None else '%g V' % ko['value'], m, why, vs),
+                              ('raise list %d VSET above 0.30 V first ("list set %d --voltage 0.31", which ends the '
+                               'hold; if list %d is in force and the output is on, its output goes to 0.31 V), then '
+                               'select list %d' % (m, m, m, n))
+                              + ('' if prev is None or ko is None else
+                                 '; or give list %d an OVP at or above %g V (list %d\'s, as sent last)' % (n, prev, m)))
 
     def select_list(self, n):
         reg, raw, val = self.convert('list', n)
         with self.changing():
+            known = self.known()
+            self._await_fresh_reading(known, ['list'] + ['list%d_voltage' % m for m, _ in _lists_maybe_in_force(known)])
             st = self.query()
             self._check_select(int(n), self.known(), st)
             sent = [self._write(reg, raw, val)]
@@ -684,6 +865,43 @@ def _role_key(group, role):
 def _known_item(known, group, role):
     k = known.get(_role_key(group, role))
     return (None, k.get('raw'), k['value']) if k and isinstance(k.get('value'), (int, float)) else None
+
+
+def _known_value(known, group, role):
+    it = _known_item(known, group, role)
+    return it[2] if it else None
+
+
+OVP_MAX_V = P.BY_KEY['ovp'].value_max          # 30.50 V: no voltage the supply allows reaches it, so an OVP this
+                                                # high never needs the terminal check
+
+
+def _hold_may_end(known, reg, value):
+    """Whether sending `value` for this VSET / list-selection register may end the low-VSET reading hold: the VSET in
+    force before was 0.30 V or below, or unknown, and the new one is not known to be that low."""
+    if reg.key == 'list':
+        sel = (known.get('list') or {}).get('value')
+        before = _known_value(known, sel, 'voltage') if isinstance(sel, int) and not isinstance(sel, bool) else None
+        after = _known_value(known, value, 'voltage') if isinstance(value, int) and not isinstance(value, bool) \
+            else None
+    else:
+        before = _known_value(known, reg.group, 'voltage')
+        after = value
+    return (before is None or vout_hidden(before)) and not vout_hidden(after)
+
+
+def _lists_maybe_in_force(known):
+    """[(n, why)]: the parameter list in force on the Chinese screen as far as this tool knows: the selected one, or
+    every list when the selection is unknown."""
+    sel = (known.get('list') or {}).get('value')
+    if isinstance(sel, int) and not isinstance(sel, bool) and 0 <= sel <= 4:
+        return [(sel, 'selected')]
+    return [(m, 'may be the one in force: the selection is unknown to this tool') for m in range(5)]
+
+
+def _ovp_lowered(val, prev):
+    """True when an OVP of val (V) is not known to be at or above the OVP in force (prev, None = unknown)."""
+    return val < OVP_MAX_V - 1e-9 and (prev is None or val < prev - 1e-9)
 
 
 def _ago(t):

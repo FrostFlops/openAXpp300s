@@ -22,7 +22,15 @@ Modelled:
   ON still switches the output on again [FIRMWARE, MEASURED for OVP];
 - screens: the Digital/Waveform registers act only there, the parameter lists only on the Chinese screen, which
   ignores DELAY/REV and applies the cut-off current (output off after 5 s below it) and cut-off time [FIRMWARE];
-- CV/CC with a resistive load (sim parameter load_ohm; default 10 MOhm, a voltmeter).
+- CV/CC with a resistive load (sim parameter load_ohm; default 10 MOhm, a voltmeter);
+- the reply's Vout is the INA226 reading, which the firmware drops while the VSET in force (the Digital VSET, or the
+  selected list's on the Chinese screen) is 0.30 V or below and the reading is above VSET + 30 mV: the last accepted
+  value is repeated instead (`0x0800C42E` to `0x0800C47C`) [FIRMWARE; not observed on hardware]. Vout is read every
+  100 ms, so a reply within the read period of a VSET change still judges the hold with the previous VSET [FIRMWARE
+  `0x0800C1C6`; the reading's smoothing filter is not modelled]. OVP compares the terminal voltage itself (the
+  firmware uses a separate ADC input), so it still sees what the reply hides;
+- an outside voltage on the terminals (sim parameter ext_v, V; 0 = none), such as a battery or a charged capacitor:
+  the terminals read the higher of the supply's own output and ext_v [GUESS, a deliberately simple model].
 
 State lives in a JSON file (state/sim/state.json) shared by all processes. Clock: the PC clock plus an offset that
 `python -m openaxpp300s.sim advance S` moves forward. OPENAXPP300S_SIM_DELAY scales the answer latency (0 in tests).
@@ -76,6 +84,8 @@ def default_state():
                   for v in (500, 1200, 2000, 2400, 3000)],
         'colors': [P.COLOR_DEFAULTS[k] for k in P.COLOR_DEFAULTS],
         'vin': 19.80, 'temp': 28.5, 'load_ohm': 1e7,
+        'ext_v': 0.0,                 # outside voltage on the terminals (battery, charged capacitor); 0 = none
+        'vout_last_mv': 0,            # the last Vout reading the firmware accepted (its low-VSET hold repeats it)
         'on_cmd': False, 't_on': 0.0, 't_off': 0.0, 'v_at_off': 0.0,
         'alarm': None, 'cut': None, 't_trip': 0.0,
         'rx_state': 'hunt', 'rx_buf': [], 'rx_t_a5': 0.0,
@@ -156,8 +166,16 @@ def _solve(st, vset_raw, iset_raw):
 
 
 def _terminal(st, t):
-    """(v, i, cc flag, on flag, t_up) at the output terminals at time t, before protection checks. A setpoint change
-    while the output is on slews with SLEW_TAU; after OFF the voltage decays with OFF_TAU."""
+    """(v, i, cc flag, on flag, t_up) at the output terminals at time t, before protection checks. An outside
+    voltage (ext_v) holds the terminals at least that high."""
+    v, i, cc, on, t_up = _own_output(st, t)
+    ext = st.get('ext_v') or 0.0
+    return (max(v, ext) if ext > 0 else v), i, cc, on, t_up
+
+
+def _own_output(st, t):
+    """(v, i, cc flag, on flag, t_up) the supply itself drives at time t. A setpoint change while the output is on
+    slews with SLEW_TAU; after OFF the voltage decays with OFF_TAU."""
     on, t_up = _flag(st, t)
     if not on:
         if st['t_off'] and t >= st['t_off']:
@@ -230,9 +248,30 @@ def output(st, t):
     return v, i, cc, on
 
 
+HOLD_VSET_RAW = 30            # 0.30 V: at or below it the firmware drops Vout readings above VSET + 30 mV
+READ_PERIOD = 0.1             # Vout is read on every second 50 ms tick [FIRMWARE 0x0800C1C6]
+
+
+def _reading_mv(st, v, t):
+    """Vout (mV) as the reply reports it. The firmware reads it from the INA226 every 100 ms and, while the VSET in
+    force is 0.30 V or below, drops a reading above VSET + 30 mV and repeats the last accepted one [FIRMWARE]. The
+    hold is judged with the VSET in force at the last read: a reply within the read period of a VSET change still
+    uses the previous VSET (a simplification: the voltage itself is taken at the reply time)."""
+    mv = round(v * 1000)
+    vset = _active(st)[0]
+    t_read = math.floor(t / READ_PERIOD + 1e-9) * READ_PERIOD
+    later = [c for c in st.get('hold_hist') or [] if c[0] > t_read]
+    if later:                                      # the VSET in force at that read: before the first later change
+        vset = min(later)[1]
+    if vset <= HOLD_VSET_RAW and mv > vset * 10 + 30:
+        return st.get('vout_last_mv', 0)
+    st['vout_last_mv'] = mv
+    return mv
+
+
 def reply(st, t):
     v, i, cc, on = output(st, t)
-    mv = round(v * 1000)
+    mv = _reading_mv(st, v, t)
     ma = round(i * 1000)
     return P.build_reply(mv, ma, mv * ma // 10000, round(st['vin'] * 100), round(_temp(st, v, i) * 10), cc, on)
 
@@ -260,6 +299,16 @@ def apply_frame(st, reg_id, data, t):
     if reg_id == P.QUERY_ID:
         return b''
     output(st, t)                                  # bring trips / cut-offs up to the frame's time
+    vset_before = _active(st)[0]
+    ans = _apply_setting(st, reg_id, data, lo, t)
+    if _active(st)[0] != vset_before:              # for the read cadence of the Vout hold (_reading_mv)
+        hist = [c for c in st.get('hold_hist') or [] if c[0] > t - 1.0]
+        st['hold_hist'] = hist[-7:] + [[t, vset_before]]
+    output(st, t)                                  # a threshold below the present value trips at once
+    return ans
+
+
+def _apply_setting(st, reg_id, data, lo, t):
     if reg_id in DIGITAL:
         if reg_id <= 0x03 and not chinese(st):
             _setpoint_change(st, t)
@@ -299,7 +348,6 @@ def apply_frame(st, reg_id, data, t):
             unit = data >> 8
             if unit <= 2:
                 L[('cut_s', 'cut_m', 'cut_h')[unit]] = lo
-    output(st, t)                                  # a threshold below the present value trips at once
     return bytes([P.ACK])
 
 

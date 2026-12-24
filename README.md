@@ -52,7 +52,9 @@ from 32.7 C to 36.0 C during the run up to 5 A).
 - currents above 5 A and powers above about 20 W;
 - the DC5525 power input (the second and third sessions used the Type-C power input);
 - CC accuracy at other output voltages (the CC table below was measured at about 3 V);
-- the EEPROM writes themselves (see [Does a status query really write the EEPROM?](#does-a-status-query-really-write-the-eeprom)).
+- the EEPROM writes on the Chinese screen, with the cursor on other fields than V-SET, and of the colour save (only
+  the Digital screen with the cursor on V-SET was probed; see
+  [Does a status query really write the EEPROM?](#does-a-status-query-really-write-the-eeprom)).
 
 Linux and macOS: the code has no Windows-only paths in the serial layer, but only Windows was tried. The test suite
 runs against the simulator (see [Simulator](#simulator)); no test opens a real port.
@@ -158,7 +160,7 @@ Commands:
 | Command | What it does |
 |---|---|
 | `ports [--probe] [--all]` | list serial ports; `--probe` asks each USB port for a PP300S status; `--all` also probes non-USB and Bluetooth ports (slow) |
-| `status` | measured output (V, A, W), input voltage, temperature, CV/CC, output state, plus the values this tool sent last and the bench limits; a note when the output is on but this tool did not switch it on (see below) |
+| `status` | measured output (V, A, W), input voltage, temperature, CV/CC, output state, plus the values this tool sent last and the bench limits; a note when the output is on but this tool did not switch it on (see below), and a `vout_note` while a VSET this tool sent last is 0.30 V or below (see [Low VSET](#low-vset-030-v-or-below)) |
 | `set` | send settings in a safe order (options below) |
 | `on [--no-wait] [--wait-timeout S]` | switch the output on (honours DELAY and REV) and wait until the voltage is up (see [On, settling and the Chinese screen](#on-settling-and-the-chinese-screen)); with DELAY or REV (as sent last) over 20 s it returns without waiting, unless `--wait-timeout` is given |
 | `off [--no-wait] [--wait-timeout S]` | switch the output off and wait until it is down |
@@ -193,6 +195,32 @@ With the output on, `set` waits until the output follows a new VSET (up to 3 s, 
 that is not above what the terminals show now (plus a small margin) is refused while the output is on, unless the same
 call lowers VSET (or ISET) below it: then the tool sends the setpoint first, waits for the output to come down, and
 only then sends the protection. With the output off it waits for the terminals to discharge first.
+
+#### Low VSET (0.30 V or below)
+
+With VSET at 0.30 V or below, firmware V1.4.4 drops voltage readings above VSET + 30 mV and repeats the last one it
+accepted, so `vout_v` cannot show a battery or charged capacitor on the output, while the supply's OVP (another
+sensor) still sees it ([`docs/PROTOCOL.md`](docs/PROTOCOL.md) section 5.2). So, while the VSET this tool sent last is
+that low:
+
+- `status` adds a `vout_note` saying so;
+- `set` refuses an OVP lower than the one in force (or, when the OVP in force is unknown to the tool, any OVP below the
+  30.50 V maximum): it cannot be checked against the terminals;
+- when the same call also raises VSET above 0.30 V and the output is off, the tool first sends VSET 0.31 V, the
+  lowest value that ends the hold, waits 0.75 s for fresh readings, and then sends the OVP before the new VSET as
+  usual; `sent` lists the 0.31 V step with a `note`;
+- with the output on, the tool does not take that step itself (for 0.75 s the output would run at 0.31 V under the
+  ISET and OCP in force, and an OCP used as a fuse below ISET could trip): such a call is refused, and you raise VSET
+  out of the hold in a call of its own first (`set --voltage 0.31`, with the `--current` you want: an OCP below
+  what the load draws at 0.31 V would trip), then repeat it;
+- to lower an OVP while working at a low voltage: `set --voltage 0.31 --ovp X` (output off), then lower the voltage
+  again; for an OVP below 0.51 V, step through 0.51 V (`--ovp 0.51`, then `set --voltage 0.3 --ovp 0.5`);
+- `list set` and `list select` apply the same rule to the list in force (or, when the selection is unknown to the
+  tool, to every list it set to 0.30 V or below).
+
+The tool knows only what it sent: a low VSET (or an OVP) set on the front panel, or an older VSET restored by a power
+cycle (only the field under the cursor is saved), is not known to it, and an unreadable `state/last_sent.json` turns
+the guard off.
 
 `list select N` makes list N of the **Chinese screen** the active one; `list set N` writes list N: `--voltage`,
 `--current`, `--ovp`, `--ocp`, `--cut-current A` (the output goes off after the current stays below it for about 6 s
@@ -352,6 +380,9 @@ The supply drives real power. Read this before connecting a load.
   setpoints, the screen, the cursor or the alarm. The tool remembers what it sent (`last_sent` in `status`), and the
   front panel may have changed things since. The `set` command refuses an OVP or OCP that is not above what the
   terminals show now (plus a small margin), unless the same call lowers the setpoint (see [CLI reference](#cli-reference)).
+- **At VSET 0.30 V or below the voltage reading can hide a battery.** The supply then drops readings above VSET +
+  30 mV, while its OVP still sees the real voltage; the tool refuses a lower OVP in that state (see
+  [Low VSET](#low-vset-030-v-or-below)).
 - **Know what is connected.** The voltage that appears on `on` is whatever is in force on the supply, which on the
   Chinese screen is the selected parameter list. Check `vout_v` after switching on.
 - **Cut-offs are silent.** On the Chinese screen the cut-off current and cut-off time switch the output off without
@@ -362,14 +393,17 @@ The supply drives real power. Read this before connecting a load.
   switch the output on with regulation frozen. Do not use the tool while the menu is open. (Found in the firmware
   disassembly; not tried on the hardware.)
 - **EEPROM wear and the DATA box.** The supply saves the front-panel field under its cursor to its EEPROM on **every
-  valid frame it receives, status queries included** (found in the firmware disassembly; the writes themselves were
-  not yet observed on the hardware; see [Does a status query really write the EEPROM?](#does-a-status-query-really-write-the-eeprom)). With the cursor on V-SET (the power-up default) that is a write to the VSET
+  valid frame it receives, status queries included** (found in the firmware disassembly and seen on the EEPROM's I2C
+  bus on 2026-11-16; see [Does a status query really write the EEPROM?](#does-a-status-query-really-write-the-eeprom)). With the cursor on V-SET (the power-up default) that is a write to the VSET
   bytes about 10 times per second when polled at the vendor app's rate of 100 ms: about one million writes in 28
   hours, near the typical rating of a 24Cxx part (about 1e6 cycles; the actual part and its rating are not known).
   The EEPROM has fixed addresses and no wear levelling. **Tip:** move the front-panel cursor to the **DATA** box (the
   last box of the setting bar, after REV) on the Digital or Waveform screen; with it selected, frames save nothing
   (firmware). Turning the knob while DATA is selected clears the Ah, Wh and time statistics (vendor manual), so leave
-  the knob alone. `watch` and `log` default to one query per second; do not go below what you need.
+  the knob alone. `watch` and `log` default to one query per second; do not go below what you need. All of this is
+  vendor firmware V1.4.4: a supply flashed with the patch in `firmware/` (its settings menu shows `(1.4.4E)`) writes
+  nothing for status queries and only changed bytes for settings (verified on the I2C bus). The tool cannot tell the
+  two apart over serial, so it keeps its warnings.
 - **Settings persistence after power-off** (from the firmware disassembly). Values sent over serial are only partly
   kept. VSET, ISET, OVP, OCP, DELAY and REV are written to the EEPROM only if their field is the one under the cursor
   when a frame arrives (VSET by default); otherwise they are gone at power-off. OPP, OTP and CC-first are kept only if
@@ -424,15 +458,19 @@ The MCP server was tested against the simulator and, on 2026-11-07, against the 
 
 ## Does a status query really write the EEPROM?
 
-Yes, by the firmware code, but it has **not been observed on the hardware**. The evidence is in the firmware V1.4.4
-disassembly (checked by hand): once a received frame has passed its checksum and tail checks, the code at
+Yes. It is in the firmware code, and on 2026-11-16 it was **seen on the hardware** with a logic analyzer on the
+EEPROM's I2C lines (unmodified firmware V1.4.4, Digital screen, cursor on V-SET, VSET 5.00 V): one status query gives
+two EEPROM byte writes, V-SET high byte to address 0x04 and low byte to 0x05, about 10 ms apart; ten queries at 10 Hz
+give twenty; a `set --ocp` with the cursor on V-SET rewrites V-SET, not OCP; with no frames the bus stays quiet.
+Details in `docs/PROTOCOL.md`, section 9. The code path, from the firmware V1.4.4 disassembly (checked by hand): once a received frame has passed its checksum and tail checks, the code at
 0x0800090C to 0x08000910 stores 1 to the RAM flag at 0x20000216, **before** the register ID is read at 0x08000912 and
 dispatched. So the status query (ID 0xFF) sets the flag like any other frame; its own case (0x08000EC0) only sets the
 reply-pending flag at 0x20000207. The main-loop save path (0x08001DEE, which branches to the cursor-field save at
 0x08001F86) then writes the front-panel field under the cursor to the EEPROM whenever that flag is set (Digital and
-Waveform screens; the Chinese screen has its own save path). Seeing the writes would take a probe on the EEPROM's I2C
-lines. The cure does not depend on that: select the **DATA** box with the front-panel cursor (see
-[Safety](#safety)), and frames save nothing.
+Waveform screens; the Chinese screen has its own save path). The cure: select the **DATA** box with the front-panel
+cursor (see [Safety](#safety)), and frames save nothing. If you are willing to reflash the supply, `firmware/` has a
+patch script for your own copy of the vendor V1.4.4 hex that stops status queries from saving and makes every EEPROM
+write compare first (see `firmware/README.md`; not part of the Python package, and the tool does not depend on it).
 
 ## Simulator
 
