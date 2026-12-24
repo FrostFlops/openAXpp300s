@@ -15,5 +15,8 @@ dist/
 # never redistributed.
 Vendor/
 FlyMcuConfig.ini
+# firmware images (the vendor hex and anything made from it, e.g. by firmware/pp300s_eepromfix.py)
+*.hex
+*.bin
 logs/
 re/
