@@ -401,7 +401,7 @@ def test_sim_low_vset_hides_an_outside_voltage_and_status_says_so(cli, simstate)
     assert 'Digital VSET 0.2 V (as sent last) is 0.30 V or below' in d['vout_note']
     assert simstate()['alarm'] is None                             # OVP 10 V is above it
     assert cli('set', '--voltage', '5')[0] == 0                    # VSET above 0.30 V: the reading is live again
-    time.sleep(0.11)                                               # ... from the next 100 ms read on
+    time.sleep(sim.READ_PERIOD + 0.01)                             # ... from the next 100 ms read on
     d = cli('status')[1][-1]
     assert d['vout_v'] == pytest.approx(3.7, abs=0.01) and 'vout_note' not in d
 
@@ -592,6 +592,7 @@ def test_set_refuses_a_list_ovp_while_the_selected_list_hides_the_terminals(cli,
     assert cli('list', 'select', '0')[0] == 0
     assert cli('list', 'set', '0', '--voltage', '0.2', '--ovp', '10')[0] == 0
     simstate(ext_v=3.7)
+    time.sleep(sim.READ_PERIOD + 0.01)        # the next Vout read is made with the battery on
     assert 'list 0 VSET 0.2 V (selected)' in cli('status')[1][-1]['vout_note']
     code, docs = cli('list', 'set', '0', '--ovp', '1')
     e = err(docs)
@@ -619,6 +620,7 @@ def test_list_select_refuses_when_the_list_in_force_hides_the_terminals(cli, sim
     assert cli('list', 'set', '0', '--voltage', '0.2', '--ovp', '10')[0] == 0
     assert cli('list', 'set', '1', '--voltage', '2', '--ovp', '3')[0] == 0
     simstate(ext_v=3.7)
+    time.sleep(sim.READ_PERIOD + 0.01)        # the next Vout read is made with the battery on
     code, docs = cli('list', 'select', '1')
     e = err(docs)
     assert code == 7 and e['code'] == 'UNSAFE_OPERATION' and 'cannot be checked' in e['message'], e
@@ -637,6 +639,7 @@ def test_list_select_with_the_selection_unknown_checks_every_low_list(cli, simst
     assert cli('list', 'set', '2', '--voltage', '0.2', '--ovp', '10')[0] == 0
     assert cli('list', 'set', '3', '--voltage', '2', '--ovp', '3')[0] == 0
     simstate(list_sel=2, ext_v=3.7)
+    time.sleep(sim.READ_PERIOD + 0.01)        # the next Vout read is made with the battery on
     d = cli('status')[1][-1]
     assert d['vout_v'] == 0.0 and 'vout_note' not in d        # the note does not guess; the guard still applies
     args = {'select': ('list', 'select', '3'), 'set-select': ('list', 'set', '3', '--ocp', '5', '--select'),
