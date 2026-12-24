@@ -15,7 +15,7 @@ This project is **not affiliated with AxinDIY**, the maker of the supply. "AX PP
 
 ## Status and tested hardware
 
-Version 0.1.1 (beta). Verified on the real supply on 2026-11-07, in three sessions: an AX PP300S with firmware V1.4.4,
+Version 0.2.0 (beta). Verified on the real supply on 2026-11-07, in three sessions: an AX PP300S with firmware V1.4.4,
 a Windows 11 PC, a CH340 USB serial chip. In the second and third sessions the supply ran from a 65 W USB-PD charger
 (about 19.8 V) on its Type-C power input, with a Fluke 289 and an electronic load as references. Before the third
 session the user calibrated the supply's current on the front panel against the (recently checked) Fluke 289.
@@ -47,6 +47,9 @@ from 32.7 C to 36.0 C during the run up to 5 A).
 
 **Not yet verified on the hardware:**
 
+- the low-VSET rules new in 0.2.0 (the refusal of a lower OVP, the 0.31 V step, `vout_note`; see
+  [Low VSET](#low-vset-030-v-or-below)): they come from the firmware disassembly and were tested against the
+  simulator only;
 - OCP, OPP and OTP trips (only OVP tripped, twice, on the first day);
 - the on-device settings menu and its effects;
 - currents above 5 A and powers above about 20 W;
